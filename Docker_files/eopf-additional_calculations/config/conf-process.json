@@ -1,0 +1,57 @@
+{
+    "function_order": [
+        "rename_by_short_name",
+        "add_pt",
+        "add_blh",
+        "add_10si",
+        "remove_10u",
+        "remove_10v"
+    ],
+    "variable_order": [
+        {
+            "var": "blh",
+            "data_type": "meteo",
+            "isobaricInhPa": "None"
+        },
+        {
+            "var": "10si",
+            "data_type": "meteo",
+            "isobaricInhPa": "None"
+        },
+        {
+            "var": "sp",
+            "data_type": "meteo",
+            "isobaricInhPa": "None"
+        },
+        {
+            "var": "aod550",
+            "data_type": "sat",
+            "isobaricInhPa": "None"
+        },
+        {
+            "var": "u",
+            "data_type": "meteo",
+            "isobaricInhPa": 850
+        },
+        {
+            "var": "r",
+            "data_type": "meteo",
+            "isobaricInhPa": 850
+        },
+        {
+            "var": "r",
+            "data_type": "meteo",
+            "isobaricInhPa": 500
+        },
+        {
+            "var": "t",
+            "data_type": "meteo",
+            "isobaricInhPa": 500
+        },
+        {
+            "var": "v",
+            "data_type": "meteo",
+            "isobaricInhPa": 500
+        }
+    ]
+}
