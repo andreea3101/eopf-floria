@@ -1,0 +1,12 @@
+metadata:
+  name: daily-floria
+  namespace: floria
+spec:
+  workflowSpec:
+    workflowTemplateRef:
+      name: floria
+  schedule: '0 15 * * *'
+status:
+  active: null
+  lastScheduledTime: null
+  conditions: null

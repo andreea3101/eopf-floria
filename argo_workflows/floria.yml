@@ -1,0 +1,1726 @@
+metadata:
+  name: floria
+  namespace: floria
+spec:
+  templates:
+    - name: format-date-forecast
+      inputs:
+        parameters:
+          - name: date
+          - name: forecast-hour
+          - name: parameters-time-forecast
+      outputs:
+        parameters:
+          - name: params-time
+            valueFrom:
+              path: /tmp/formatted_nwp.json
+      metadata: {}
+      script:
+        name: ''
+        image: python:slim-buster
+        command:
+          - python3
+        resources: {}
+        source: |
+          import json
+          from datetime import datetime
+          input_date_time="{{inputs.parameters.date}}"
+          input_json={{inputs.parameters.parameters-time-forecast}}
+          input_hour="{{inputs.parameters.forecast-hour}}"
+
+          def update_json(json_data, input_date_time, input_hour):
+              # Reformater input_date_time pour extraire uniquement la date (YYYY-MM-DD)
+              input_date = datetime.strptime(input_date_time, "%Y-%m-%dT%H:%M:%SZ").strftime("%Y-%m-%d")
+              
+              # Formatter les nouvelles valeurs en format ISO 8601
+              formatted_run_time = f"{input_date}T00:00:00.000Z"
+              formatted_forecast = f"{input_date}T{input_hour}:00:00.000Z"
+              
+              # Mettre à jour les valeurs
+              json_data["run_time"] = formatted_run_time
+              json_data["forecasts"] = [formatted_forecast]
+              
+              return json_data
+
+          if __name__ == "__main__":
+              updated_json = update_json(input_json, input_date_time, input_hour)
+              
+              # Sauvegarde et affichage du résultat
+              updated_json_str = json.dumps(updated_json, indent=4)
+              print(updated_json_str)
+              with open('/tmp/formatted_nwp.json', 'w') as f:
+                  f.write(updated_json_str)
+    - name: select-tiles
+      inputs:
+        parameters:
+          - name: workdir
+          - name: input-dir
+          - name: config-dir
+          - name: config-file
+          - name: config-bucket
+          - name: outdir
+          - name: output-list-zones
+          - name: output-list-zones-zipped
+          - name: roi
+        artifacts:
+          - name: conf_zones
+            path: >-
+              /{{inputs.parameters.config-dir}}/{{inputs.parameters.config-file}}
+            s3:
+              key: >-
+                {{inputs.parameters.config-bucket}}/{{inputs.parameters.config-file}}
+      outputs:
+        parameters:
+          - name: list-zones
+            valueFrom:
+              path: /tmp/zones.txt
+          - name: nb-zones
+            valueFrom:
+              path: /tmp/nb_zones.txt
+      metadata: {}
+      script:
+        name: ''
+        image: >-
+          artifactory.thalesdigital.io/private-docker-aes-datavalo/floria/select_tiles_image
+        command:
+          - python3
+        resources: {}
+        source: >
+          import ast 
+
+          import netCDF4 
+
+          import xarray as xr 
+
+          import argparse
+
+          import numpy as np
+
+          import json
+
+          zones_file="/{{inputs.parameters.config-dir}}/{{inputs.parameters.config-file}}"
+
+          ROI="{{inputs.parameters.roi}}"
+
+          def search_zones(zones_file, ROI):
+            # Ouvrir le fichier NetCDF
+            ds_zones = xr.open_dataset(zones_file)
+
+            # Récupérer les latitudes et longitudes
+            lats = ds_zones['latitudes'].values  # shape: (south_north, west_east)
+            lons = ds_zones['longitudes'].values  # shape: (south_north, west_east)
+
+            # Lire la région d'intérêt (ROI)
+            lat_min, lon_min, lat_max, lon_max = ast.literal_eval(ROI)
+
+            # Créer un masque pour savoir où se trouve la ROI dans les coordonnées
+            mask = (
+                (lats >= lat_min) & (lats <= lat_max) &
+                (lons >= lon_min) & (lons <= lon_max)
+            )
+
+            # Trouver les indices des lignes et colonnes qui matchent la ROI
+            valid_indices = np.where(mask)
+            if len(valid_indices[0]) == 0 or len(valid_indices[1]) == 0:
+                return []
+
+            south_north_min = int(np.min(valid_indices[0]))
+            south_north_max = int(np.max(valid_indices[0]))
+            west_east_min = int(np.min(valid_indices[1]))
+            west_east_max = int(np.max(valid_indices[1]))
+
+            # Extraire la sous-région avec sel, en utilisant les dimensions indexées
+            ds_roi = ds_zones.sel(
+                south_north=slice(south_north_min, south_north_max),
+                west_east=slice(west_east_min, west_east_max)
+            )
+
+            # Extraire les noms de zones uniques dans cette région
+            list_zones = np.unique(ds_roi["zone_name"].values)
+            return list_zones.tolist()
+
+          if __name__ == "__main__":
+              list_zones = search_zones(zones_file, ROI)
+              zones_json = json.dumps(list_zones)
+              # ✅ écrire le JSON correctement formaté pour Argo
+              with open('/tmp/zones.txt', 'w') as f:
+                  f.write(zones_json)
+
+              # ✅ nombre de zones à part (utile si besoin d’une boucle sur la taille)
+              with open('/tmp/nb_zones.txt', 'w') as f:
+                  f.write(str(len(list_zones)))
+    - name: format-date-satellite
+      inputs:
+        parameters:
+          - name: date
+          - name: start-satellite-hour
+          - name: end-satellite-hour
+          - name: parameters-time-satellite
+      outputs:
+        parameters:
+          - name: params-time
+            valueFrom:
+              path: /tmp/formatted_sat.json
+          - name: day
+            valueFrom:
+              path: /tmp/day.txt
+      metadata: {}
+      script:
+        name: ''
+        image: python:slim-buster
+        command:
+          - python3
+        resources: {}
+        source: |
+          import json
+          from datetime import datetime
+          input_date_time="{{inputs.parameters.date}}"
+          input_json={{inputs.parameters.parameters-time-satellite}}
+          start_hour="{{inputs.parameters.start-satellite-hour}}"
+          end_hour="{{inputs.parameters.end-satellite-hour}}"
+
+          def update_json(json_data, input_date_time, start_hour, end_hour):
+              # Reformater input_date_time pour extraire uniquement la date (YYYY-MM-DD)
+              input_date = datetime.strptime(input_date_time, "%Y-%m-%dT%H:%M:%SZ").strftime("%Y-%m-%d")
+              
+              # Formatter les nouvelles valeurs en format ISO 8601
+              start_time = f"{input_date}T{start_hour}:00:00.000Z"
+              end_time = f"{input_date}T{end_hour}:00:00.000Z"
+              
+              # Mettre à jour les valeurs
+              json_data["start_time"] = start_time
+              json_data["end_time"] = end_time
+              
+              return json_data, input_date
+
+          if __name__ == "__main__":
+              updated_dict, day = update_json(input_json, input_date_time, start_hour, end_hour)
+              # Sauvegarde et affichage du résultat
+              updated_json_str = json.dumps(updated_dict, indent=4)
+              print(updated_json_str)
+              print(day)
+              with open('/tmp/formatted_sat.json', 'w') as f:
+                  f.write(updated_json_str)
+              with open('/tmp/day.txt', 'w') as f:
+                  f.write(day)
+    - name: fetch-process-config
+      inputs:
+        parameters:
+          - name: process-config
+          - name: output-dir
+          - name: process-config-file
+          - name: process
+      outputs:
+        parameters:
+          - name: config-zipped
+            value: '{{workflow.name}}/{{inputs.parameters.process}}.tgz'
+          - name: conf-process-file
+            value: '{{inputs.parameters.process-config-file}}'
+        artifacts:
+          - name: parameters
+            path: '{{inputs.parameters.output-dir}}'
+            s3:
+              key: '{{workflow.name}}/{{inputs.parameters.process}}.tgz'
+      metadata: {}
+      script:
+        name: ''
+        image: python:slim-buster
+        command:
+          - python3
+        resources: {}
+        source: |
+          import sys
+          import json
+
+          dictProcessConfig={{inputs.parameters.process-config}}
+          filenameProcessConfig="{{inputs.parameters.process-config-file}}"
+          output_dir="{{inputs.parameters.output-dir}}"
+
+          def create_json_file(dict_, filename, output_dir):
+              print("Creating JSON file: " + filename)
+              print("Output directory: " + output_dir)
+              try:
+                  updated_json = json.dumps(dict_, indent=4)
+                  print(updated_json)
+                  with open(f"{output_dir}/{filename}", 'w') as outfile:
+                      outfile.write(updated_json)
+              except json.JSONDecodeError:
+                  print("Invalid JSON format. Please provide a valid JSON string.")
+
+          if __name__ == "__main__":
+            create_json_file(dictProcessConfig, filenameProcessConfig, output_dir)
+    - name: icon-eu
+      inputs:
+        parameters:
+          - name: model
+          - name: workdir
+          - name: params-dir
+          - name: execution-dir
+          - name: output-dir
+          - name: share-dir
+          - name: config-file
+          - name: params-archive
+          - name: params-variables-file
+          - name: params-time-file
+          - name: metaparams-file
+          - name: exec_file
+        artifacts:
+          - name: parameters
+            path: '{{inputs.parameters.workdir}}/{{inputs.parameters.params-dir}}'
+            s3:
+              key: '{{inputs.parameters.params-archive}}'
+          - name: config
+            path: >-
+              {{inputs.parameters.workdir}}/{{inputs.parameters.share-dir}}/{{inputs.parameters.config-file}}
+            s3:
+              key: '{{inputs.parameters.config-file}}'
+      outputs:
+        parameters:
+          - name: logs
+            value: '{{inputs.parameters.exec_file}}'
+          - name: outfile
+            value: '{{inputs.parameters.model}}.tgz'
+          - name: model-name
+            value: '{{inputs.parameters.model}}'
+        artifacts:
+          - name: request-outputs
+            path: '{{inputs.parameters.workdir}}/{{inputs.parameters.output-dir}}'
+            s3:
+              key: '{{workflow.name}}/{{inputs.parameters.model}}.tgz'
+          - name: logs
+            path: '{{inputs.parameters.workdir}}/{{inputs.parameters.execution-dir}}'
+            s3:
+              key: '{{workflow.name}}/{{inputs.parameters.exec_file}}'
+      metadata: {}
+      container:
+        name: request-icon-eu
+        image: >-
+          artifactory.thalesdigital.io/private-docker-aes-datavalo/agregateur/agregateur-forecast-request-icon_eu:{{workflow.parameters.versionAgg}}
+        command:
+          - python
+          - request.py
+        args:
+          - '--logs_file'
+          - >-
+            ./{{inputs.parameters.execution-dir}}/{{inputs.parameters.exec_file}}
+          - '--config_file'
+          - ./{{inputs.parameters.share-dir}}/{{inputs.parameters.config-file}}
+          - '--params_time'
+          - >-
+            ./{{inputs.parameters.params-dir}}/{{inputs.parameters.params-time-file}}
+          - '--params_variables'
+          - >-
+            ./{{inputs.parameters.params-dir}}/{{inputs.parameters.params-variables-file}}
+          - '--metaparams'
+          - >-
+            ./{{inputs.parameters.params-dir}}/{{inputs.parameters.metaparams-file}}
+          - '--output_dir'
+          - ./{{inputs.parameters.output-dir}}/
+        resources: {}
+    - name: ifs
+      inputs:
+        parameters:
+          - name: model
+          - name: workdir
+          - name: params-dir
+          - name: execution-dir
+          - name: output-dir
+          - name: share-dir
+          - name: config-file
+          - name: params-archive
+          - name: params-variables-file
+          - name: params-time-file
+          - name: metaparams-file
+          - name: exec_file
+        artifacts:
+          - name: parameters
+            path: '{{inputs.parameters.workdir}}/{{inputs.parameters.params-dir}}'
+            s3:
+              key: '{{inputs.parameters.params-archive}}'
+          - name: config
+            path: >-
+              {{inputs.parameters.workdir}}/{{inputs.parameters.share-dir}}/{{inputs.parameters.config-file}}
+            s3:
+              key: '{{inputs.parameters.config-file}}'
+      outputs:
+        parameters:
+          - name: logs
+            value: '{{inputs.parameters.exec_file}}'
+          - name: outfile
+            value: '{{inputs.parameters.model}}.tgz'
+          - name: model-name
+            value: '{{inputs.parameters.model}}'
+        artifacts:
+          - name: request-outputs
+            path: '{{inputs.parameters.workdir}}/{{inputs.parameters.output-dir}}'
+            s3:
+              key: '{{workflow.name}}/{{inputs.parameters.model}}.tgz'
+          - name: logs
+            path: '{{inputs.parameters.workdir}}/{{inputs.parameters.execution-dir}}'
+            s3:
+              key: '{{workflow.name}}/{{inputs.parameters.exec_file}}'
+      metadata: {}
+      container:
+        name: request-ifs
+        image: >-
+          artifactory.thalesdigital.io/private-docker-aes-datavalo/agregateur/agregateur-forecast-request-ifs:{{workflow.parameters.versionAgg}}
+        command:
+          - python
+          - request.py
+        args:
+          - '--logs_file'
+          - >-
+            ./{{inputs.parameters.execution-dir}}/{{inputs.parameters.exec_file}}
+          - '--config_file'
+          - ./{{inputs.parameters.share-dir}}/{{inputs.parameters.config-file}}
+          - '--params_time'
+          - >-
+            {{inputs.parameters.workdir}}/{{inputs.parameters.params-dir}}/{{inputs.parameters.params-time-file}}
+          - '--params_variables'
+          - >-
+            {{inputs.parameters.workdir}}/{{inputs.parameters.params-dir}}/{{inputs.parameters.params-variables-file}}
+          - '--metaparams'
+          - >-
+            {{inputs.parameters.workdir}}/{{inputs.parameters.params-dir}}/{{inputs.parameters.metaparams-file}}
+          - '--output_dir'
+          - '{{inputs.parameters.workdir}}/{{inputs.parameters.output-dir}}/'
+        resources: {}
+    - name: slstr-2-aod
+      inputs:
+        parameters:
+          - name: model
+          - name: workdir
+          - name: params-dir
+          - name: execution-dir
+          - name: output-dir
+          - name: share-dir
+          - name: config-file
+          - name: params-archive
+          - name: params-variables-file
+          - name: params-time-file
+          - name: metaparams-file
+          - name: exec_file
+        artifacts:
+          - name: parameters
+            path: '{{inputs.parameters.workdir}}/{{inputs.parameters.params-dir}}'
+            s3:
+              key: '{{inputs.parameters.params-archive}}'
+          - name: config
+            path: >-
+              {{inputs.parameters.workdir}}/{{inputs.parameters.share-dir}}/{{inputs.parameters.config-file}}
+            s3:
+              key: '{{inputs.parameters.config-file}}'
+      outputs:
+        parameters:
+          - name: logs
+            value: '{{workflow.name}}/{{inputs.parameters.exec_file}}'
+          - name: outfile
+            value: '{{workflow.name}}/{{inputs.parameters.model}}.tgz'
+          - name: model-name
+            value: '{{inputs.parameters.model}}'
+        artifacts:
+          - name: request-outputs
+            path: '{{inputs.parameters.workdir}}/{{inputs.parameters.output-dir}}'
+            s3:
+              key: '{{workflow.name}}/{{inputs.parameters.model}}.tgz'
+          - name: logs
+            path: '{{inputs.parameters.workdir}}/{{inputs.parameters.execution-dir}}'
+            s3:
+              key: '{{workflow.name}}/{{inputs.parameters.exec_file}}'
+      metadata: {}
+      container:
+        name: request-slstr_2_aod
+        image: >-
+          artifactory.thalesdigital.io/private-docker-aes-datavalo/agregateur/agregateur-satellite-request-slstr_2_aod:{{workflow.parameters.versionAgg}}
+        command:
+          - python
+          - download_S3_EUMDAC_OO.py
+        args:
+          - '--logs_file'
+          - >-
+            ./{{inputs.parameters.execution-dir}}/{{inputs.parameters.exec_file}}
+          - '--config_file'
+          - ./{{inputs.parameters.share-dir}}/{{inputs.parameters.config-file}}
+          - '--params_time'
+          - >-
+            {{inputs.parameters.workdir}}/{{inputs.parameters.params-dir}}/{{inputs.parameters.params-time-file}}
+          - '--params_variables'
+          - >-
+            {{inputs.parameters.workdir}}/{{inputs.parameters.params-dir}}/{{inputs.parameters.params-variables-file}}
+          - '--metaparams'
+          - >-
+            {{inputs.parameters.workdir}}/{{inputs.parameters.params-dir}}/{{inputs.parameters.metaparams-file}}
+          - '--output_dir'
+          - >-
+            {{inputs.parameters.workdir}}/{{inputs.parameters.output-dir}}/{{inputs.parameters.model}}
+        resources: {}
+    - name: sy-2-aod
+      inputs:
+        parameters:
+          - name: model
+          - name: workdir
+          - name: params-dir
+          - name: execution-dir
+          - name: output-dir
+          - name: share-dir
+          - name: config-file
+          - name: params-archive
+          - name: params-variables-file
+          - name: params-time-file
+          - name: metaparams-file
+          - name: exec_file
+        artifacts:
+          - name: parameters
+            path: '{{inputs.parameters.workdir}}/{{inputs.parameters.params-dir}}'
+            s3:
+              key: '{{inputs.parameters.params-archive}}'
+          - name: config
+            path: >-
+              {{inputs.parameters.workdir}}/{{inputs.parameters.share-dir}}/{{inputs.parameters.config-file}}
+            s3:
+              key: '{{inputs.parameters.config-file}}'
+      outputs:
+        parameters:
+          - name: logs
+            value: '{{workflow.name}}/{{inputs.parameters.exec_file}}'
+          - name: outfile
+            value: '{{workflow.name}}/{{inputs.parameters.model}}.tgz'
+          - name: model-name
+            value: '{{inputs.parameters.model}}'
+        artifacts:
+          - name: request-outputs
+            path: '{{inputs.parameters.workdir}}/{{inputs.parameters.output-dir}}'
+            s3:
+              key: '{{workflow.name}}/{{inputs.parameters.model}}.tgz'
+          - name: logs
+            path: '{{inputs.parameters.workdir}}/{{inputs.parameters.execution-dir}}'
+            s3:
+              key: '{{workflow.name}}/{{inputs.parameters.exec_file}}'
+      metadata: {}
+      container:
+        name: request-sy_2_aod
+        image: >-
+          artifactory.thalesdigital.io/private-docker-aes-datavalo/agregateur/agregateur-satellite-request-sy_2_aod:{{workflow.parameters.versionAgg}}
+        command:
+          - python
+          - download_S3_SY_2_AOD_EODAG.py
+        args:
+          - '--logs_file'
+          - >-
+            ./{{inputs.parameters.execution-dir}}/{{inputs.parameters.exec_file}}
+          - '--config_file'
+          - ./{{inputs.parameters.share-dir}}/{{inputs.parameters.config-file}}
+          - '--params_time'
+          - >-
+            {{inputs.parameters.workdir}}/{{inputs.parameters.params-dir}}/{{inputs.parameters.params-time-file}}
+          - '--params_variables'
+          - >-
+            {{inputs.parameters.workdir}}/{{inputs.parameters.params-dir}}/{{inputs.parameters.params-variables-file}}
+          - '--metaparams'
+          - >-
+            {{inputs.parameters.workdir}}/{{inputs.parameters.params-dir}}/{{inputs.parameters.metaparams-file}}
+          - '--output_dir'
+          - >-
+            {{inputs.parameters.workdir}}/{{inputs.parameters.output-dir}}/{{inputs.parameters.model}}
+        resources: {}
+    - name: mv
+      inputs:
+        parameters:
+          - name: input-dir
+          - name: output-dir
+          - name: outfile
+          - name: first-source
+          - name: second-source
+        artifacts:
+          - name: first-source
+            path: >-
+              /{{inputs.parameters.input-dir}}/{{inputs.parameters.first-source}}/
+            s3:
+              key: '{{workflow.name}}/{{inputs.parameters.first-source}}.tgz'
+            optional: true
+          - name: second-source
+            path: >-
+              /{{inputs.parameters.input-dir}}/{{inputs.parameters.second-source}}/
+            s3:
+              key: '{{workflow.name}}/{{inputs.parameters.second-source}}.tgz'
+            optional: true
+      outputs:
+        parameters:
+          - name: outfile
+            value: '{{workflow.name}}/{{inputs.parameters.outfile}}'
+        artifacts:
+          - name: ouptuts
+            path: /{{inputs.parameters.output-dir}}/
+            s3:
+              key: '{{workflow.name}}/{{inputs.parameters.outfile}}'
+      metadata: {}
+      script:
+        name: mv-script
+        image: >-
+          artifactory.thalesdigital.io/private-docker-aes-datavalo/dtf/debian:9.4
+        command:
+          - /bin/bash
+        resources: {}
+        source: |
+          ls
+          mkdir /{{inputs.parameters.output-dir}} 
+          ls
+          cd ./{{inputs.parameters.input-dir}}
+          ls
+          for folder in */; do
+            if [ -d "$folder" ]; then
+              if [ -n "$(find "$folder" -maxdepth 10 -type f)" ]; then
+                mv "$folder"* ../{{inputs.parameters.output-dir}}/
+              fi
+            fi
+          done
+          ls ../{{inputs.parameters.output-dir}}
+    - name: merge-satellite
+      inputs:
+        parameters:
+          - name: workdir
+          - name: params-dir
+          - name: params-variables
+          - name: input-dir
+          - name: output-dir
+          - name: tmp_dir
+          - name: execution-dir
+          - name: execution-file
+          - name: params-archive
+          - name: inzipped
+          - name: outzipped
+          - name: share-dir
+          - name: params-variables-file
+          - name: params-time-file
+          - name: metaparams-file
+          - name: config-file
+        artifacts:
+          - name: inputs
+            path: '{{inputs.parameters.workdir}}/{{inputs.parameters.input-dir}}'
+            s3:
+              key: '{{inputs.parameters.inzipped}}'
+          - name: parameters
+            path: '{{inputs.parameters.workdir}}/{{inputs.parameters.params-dir}}'
+            s3:
+              key: '{{inputs.parameters.params-archive}}'
+          - name: config
+            path: >-
+              {{inputs.parameters.workdir}}/{{inputs.parameters.share-dir}}/{{inputs.parameters.config-file}}
+            s3:
+              key: '{{inputs.parameters.config-file}}'
+      outputs:
+        parameters:
+          - name: tmp_dir
+            value: '{{inputs.parameters.tmp_dir}}'
+          - name: outfile
+            value: '{{workflow.name}}/{{inputs.parameters.outzipped}}'
+          - name: outlogs
+            value: '{{workflow.name}}/{{inputs.parameters.execution-file}}'
+        artifacts:
+          - name: merged
+            path: '{{inputs.parameters.workdir}}/{{inputs.parameters.output-dir}}'
+            s3:
+              key: '{{workflow.name}}/{{inputs.parameters.outzipped}}'
+          - name: logs
+            path: '{{inputs.parameters.workdir}}/{{inputs.parameters.execution-dir}}'
+            s3:
+              key: '{{workflow.name}}/{{inputs.parameters.execution-file}}.tgz'
+      metadata: {}
+      container:
+        name: merge-satellite
+        image: >-
+          artifactory.thalesdigital.io/private-docker-aes-datavalo/agregateur/agregateur-satellite-merge:{{workflow.parameters.versionAgg}}
+        command:
+          - python
+          - main.py
+        args:
+          - '--logs_file'
+          - >-
+            {{inputs.parameters.workdir}}/{{inputs.parameters.execution-dir}}/{{inputs.parameters.execution-file}}
+          - '--config_file'
+          - >-
+            {{inputs.parameters.workdir}}/{{inputs.parameters.share-dir}}/{{inputs.parameters.config-file}}
+          - '--params_time'
+          - >-
+            {{inputs.parameters.workdir}}/{{inputs.parameters.params-dir}}/{{inputs.parameters.params-time-file}}
+          - '--params_variables'
+          - >-
+            {{inputs.parameters.workdir}}/{{inputs.parameters.params-dir}}/{{inputs.parameters.params-variables-file}}
+          - '--metaparams'
+          - >-
+            {{inputs.parameters.workdir}}/{{inputs.parameters.params-dir}}/{{inputs.parameters.metaparams-file}}
+          - '--output_dir'
+          - '{{inputs.parameters.workdir}}/{{inputs.parameters.output-dir}}'
+          - '--input_dir'
+          - '{{inputs.parameters.workdir}}/{{inputs.parameters.input-dir}}'
+          - '--tmp_dir'
+          - '{{inputs.parameters.workdir}}/{{inputs.parameters.tmp_dir}}'
+        resources: {}
+    - name: merge-forecast
+      inputs:
+        parameters:
+          - name: workdir
+          - name: params-dir
+          - name: params-variables
+          - name: input-dir
+          - name: output-dir
+          - name: output-nc
+          - name: execution-dir
+          - name: execution-file
+          - name: params-archive
+          - name: inzipped
+          - name: outzipped
+          - name: share-dir
+          - name: params-variables-file
+          - name: params-time-file
+          - name: metaparams-file
+          - name: config-file
+        artifacts:
+          - name: inputs
+            path: '{{inputs.parameters.workdir}}/{{inputs.parameters.input-dir}}'
+            s3:
+              key: '{{inputs.parameters.inzipped}}'
+          - name: parameters
+            path: '{{inputs.parameters.workdir}}/{{inputs.parameters.params-dir}}'
+            s3:
+              key: '{{inputs.parameters.params-archive}}'
+          - name: config
+            path: >-
+              {{inputs.parameters.workdir}}/{{inputs.parameters.share-dir}}/{{inputs.parameters.config-file}}
+            s3:
+              key: '{{inputs.parameters.config-file}}'
+      outputs:
+        parameters:
+          - name: output-nc
+            value: '{{inputs.parameters.output-nc}}'
+          - name: outfile
+            value: '{{workflow.name}}/{{inputs.parameters.outzipped}}'
+          - name: outlogs
+            value: '{{workflow.name}}/{{inputs.parameters.execution-file}}'
+        artifacts:
+          - name: merged
+            path: '{{inputs.parameters.workdir}}/{{inputs.parameters.output-dir}}'
+            s3:
+              key: '{{workflow.name}}/{{inputs.parameters.outzipped}}'
+          - name: logs
+            path: '{{inputs.parameters.workdir}}/{{inputs.parameters.execution-dir}}'
+            s3:
+              key: '{{workflow.name}}/{{inputs.parameters.execution-file}}.tgz'
+      metadata: {}
+      container:
+        name: merge-forecast
+        image: >-
+          artifactory.thalesdigital.io/private-docker-aes-datavalo/agregateur/agregateur-forecast-merge:{{workflow.parameters.versionAgg}}
+        command:
+          - python
+          - extract.py
+        args:
+          - '--logs_file'
+          - >-
+            ./{{inputs.parameters.execution-dir}}/{{inputs.parameters.execution-file}}
+          - '--config_file'
+          - ./{{inputs.parameters.share-dir}}/{{inputs.parameters.config-file}}
+          - '--params_time'
+          - >-
+            ./{{inputs.parameters.params-dir}}/{{inputs.parameters.params-time-file}}
+          - '--params_variables'
+          - >-
+            ./{{inputs.parameters.params-dir}}/{{inputs.parameters.params-variables-file}}
+          - '--metaparams'
+          - >-
+            ./{{inputs.parameters.params-dir}}/{{inputs.parameters.metaparams-file}}
+          - '--output_dir'
+          - '{{inputs.parameters.workdir}}/{{inputs.parameters.output-dir}}/'
+          - '--input_dir'
+          - ./{{inputs.parameters.input-dir}}/
+          - '--output_file'
+          - '{{inputs.parameters.output-nc}}'
+        resources: {}
+    - name: box-forecast
+      inputs:
+        parameters:
+          - name: workdir
+          - name: params-dir
+          - name: params-variables
+          - name: input-dir
+          - name: input-nc
+          - name: output-dir
+          - name: output-nc
+          - name: execution-dir
+          - name: execution-file
+          - name: params-archive
+          - name: inzipped
+          - name: outzipped
+          - name: share-dir
+          - name: params-variables-file
+          - name: params-time-file
+          - name: metaparams-file
+          - name: config-file
+        artifacts:
+          - name: inputs
+            path: '{{inputs.parameters.workdir}}/{{inputs.parameters.input-dir}}'
+            s3:
+              key: '{{inputs.parameters.inzipped}}'
+          - name: parameters
+            path: '{{inputs.parameters.workdir}}/{{inputs.parameters.params-dir}}'
+            s3:
+              key: '{{inputs.parameters.params-archive}}'
+      outputs:
+        parameters:
+          - name: output-nc
+            value: '{{inputs.parameters.output-nc}}'
+          - name: outfile
+            value: '{{workflow.name}}/{{inputs.parameters.outzipped}}'
+          - name: outlogs
+            value: '{{workflow.name}}/{{inputs.parameters.execution-file}}'
+        artifacts:
+          - name: merged
+            path: '{{inputs.parameters.workdir}}/{{inputs.parameters.output-dir}}'
+            s3:
+              key: '{{workflow.name}}/{{inputs.parameters.outzipped}}'
+          - name: logs
+            path: '{{inputs.parameters.workdir}}/{{inputs.parameters.execution-dir}}'
+            s3:
+              key: '{{workflow.name}}/{{inputs.parameters.execution-file}}.tgz'
+      metadata: {}
+      container:
+        name: box
+        image: >-
+          artifactory.thalesdigital.io/private-docker-aes-datavalo/agregateur/agregateur-forecast-box:{{workflow.parameters.versionAgg}}
+        command:
+          - python3
+          - box.py
+        args:
+          - '--logs_file'
+          - >-
+            ./{{inputs.parameters.execution-dir}}/{{inputs.parameters.execution-file}}
+          - '--metaparams'
+          - >-
+            ./{{inputs.parameters.params-dir}}/{{inputs.parameters.metaparams-file}}
+          - '--output_dir'
+          - '{{inputs.parameters.workdir}}/{{inputs.parameters.output-dir}}/'
+          - '--input_dir'
+          - '{{inputs.parameters.workdir}}/{{inputs.parameters.input-dir}}/'
+          - '--input_file'
+          - '{{inputs.parameters.input-nc}}'
+          - '--output_file'
+          - '{{inputs.parameters.output-nc}}'
+        resources: {}
+    - name: additional-calculations
+      inputs:
+        parameters:
+          - name: workdir
+          - name: input-dir
+          - name: config-dir
+          - name: weather-dir
+          - name: sat-dir
+          - name: outdir
+          - name: config-zipped
+          - name: config-file
+          - name: input-weather
+          - name: input-weather-zipped
+          - name: output-weather
+          - name: input-satellite
+          - name: input-satellite-zipped
+          - name: output-satellite
+          - name: outzipped
+        artifacts:
+          - name: inputs-weather
+            path: >-
+              {{inputs.parameters.workdir}}/{{inputs.parameters.input-dir}}/{{inputs.parameters.weather-dir}}
+            s3:
+              key: '{{inputs.parameters.input-weather-zipped}}'
+          - name: inputs-satellite
+            path: >-
+              {{inputs.parameters.workdir}}/{{inputs.parameters.input-dir}}/{{inputs.parameters.sat-dir}}
+            s3:
+              key: '{{inputs.parameters.input-satellite-zipped}}'
+          - name: config
+            path: '{{inputs.parameters.workdir}}/{{inputs.parameters.config-dir}}'
+            s3:
+              key: '{{inputs.parameters.config-zipped}}'
+      outputs:
+        parameters:
+          - name: outfile-weather
+            value: '{{inputs.parameters.output-weather}}'
+          - name: outfile-satellite
+            value: '{{inputs.parameters.output-satellite}}'
+          - name: aird-zipped
+            value: '{{workflow.name}}/{{inputs.parameters.outzipped}}'
+        artifacts:
+          - name: merged
+            path: >-
+              {{inputs.parameters.workdir}}/{{inputs.parameters.input-dir}}/{{inputs.parameters.outdir}}
+            s3:
+              key: '{{workflow.name}}/{{inputs.parameters.outzipped}}'
+      metadata: {}
+      container:
+        name: additional-calculations
+        image: >-
+          artifactory.thalesdigital.io/private-docker-aes-datavalo/floria/additional_calculations_image
+        command:
+          - python
+          - additionnal_calculations.py
+        args:
+          - '--weather_file'
+          - >-
+            {{inputs.parameters.workdir}}/{{inputs.parameters.input-dir}}/{{inputs.parameters.weather-dir}}/{{inputs.parameters.input-weather}}
+          - '--sat_file'
+          - >-
+            {{inputs.parameters.workdir}}/{{inputs.parameters.input-dir}}/{{inputs.parameters.sat-dir}}/{{inputs.parameters.input-satellite}}
+          - '--config_file'
+          - >-
+            {{inputs.parameters.workdir}}/{{inputs.parameters.config-dir}}/{{inputs.parameters.config-file}}
+          - '--output_meteo'
+          - >-
+            {{inputs.parameters.workdir}}/{{inputs.parameters.input-dir}}/{{inputs.parameters.outdir}}/{{inputs.parameters.output-weather}}
+          - '--output_sat'
+          - >-
+            {{inputs.parameters.workdir}}/{{inputs.parameters.input-dir}}/{{inputs.parameters.outdir}}/{{inputs.parameters.output-satellite}}
+        resources: {}
+    - name: ai-inference
+      inputs:
+        parameters:
+          - name: workdir
+          - name: input-dir
+          - name: config-dir
+          - name: weather-dir
+          - name: sat-dir
+          - name: outdir
+          - name: config-zipped
+          - name: config-file
+          - name: zone
+          - name: input-weather
+          - name: input-satellite
+          - name: input-zipped
+          - name: output-ai
+          - name: outzipped
+        artifacts:
+          - name: inputs
+            path: '{{inputs.parameters.workdir}}/{{inputs.parameters.input-dir}}/raw'
+            s3:
+              key: '{{inputs.parameters.input-zipped}}'
+          - name: config
+            path: '{{inputs.parameters.workdir}}/{{inputs.parameters.config-dir}}'
+            s3:
+              key: '{{inputs.parameters.config-zipped}}'
+          - name: models
+            path: >-
+              {{inputs.parameters.workdir}}/{{inputs.parameters.input-dir}}/{{inputs.parameters.zone}}.zip
+            s3:
+              key: static/{{inputs.parameters.zone}}.zip
+      outputs:
+        parameters:
+          - name: outfile-ai
+            value: '{{inputs.parameters.output-ai}}'
+          - name: outfile-ai-zipped
+            value: '{{workflow.name}}/{{inputs.parameters.outzipped}}'
+        artifacts:
+          - name: ai-infered
+            path: >-
+              {{inputs.parameters.workdir}}/{{inputs.parameters.input-dir}}/{{inputs.parameters.outdir}}
+            s3:
+              key: '{{workflow.name}}/{{inputs.parameters.outzipped}}'
+      metadata: {}
+      container:
+        name: inference-ml-image
+        image: >-
+          artifactory.thalesdigital.io/private-docker-aes-datavalo/floria/inference_ml_image
+        command:
+          - python
+          - inference_ml.py
+        args:
+          - '--weather_file'
+          - >-
+            {{inputs.parameters.workdir}}/{{inputs.parameters.input-dir}}/raw/{{inputs.parameters.input-weather}}
+          - '--sat_file'
+          - >-
+            {{inputs.parameters.workdir}}/{{inputs.parameters.input-dir}}/raw/{{inputs.parameters.input-satellite}}
+          - '--model_folder_zip'
+          - >-
+            {{inputs.parameters.workdir}}/{{inputs.parameters.input-dir}}/{{inputs.parameters.zone}}.zip
+          - '--config_file'
+          - >-
+            {{inputs.parameters.workdir}}/{{inputs.parameters.config-dir}}/{{inputs.parameters.config-file}}
+          - '--output_infered'
+          - >-
+            {{inputs.parameters.workdir}}/{{inputs.parameters.input-dir}}/{{inputs.parameters.outdir}}/{{inputs.parameters.output-ai}}
+        resources: {}
+    - name: nominal-workflow
+      inputs: {}
+      outputs: {}
+      metadata: {}
+      dag:
+        tasks:
+          - name: select-tiles
+            template: select-tiles
+            arguments:
+              parameters:
+                - name: workdir
+                  value: /home/app
+                - name: input-dir
+                  value: data
+                - name: config-dir
+                  value: config
+                - name: config-file
+                  value: config_zone.nc
+                - name: config-bucket
+                  value: static
+                - name: outdir
+                  value: out
+                - name: output-list-zones
+                  value: zones.txt
+                - name: output-list-zones-zipped
+                  value: ZONES.tgz
+                - name: roi
+                  value: >-
+                    [{{=jsonpath(workflow.parameters.metaparamsSatellite,'$.PARAMETER.southern_lat')}},
+                    {{=jsonpath(workflow.parameters.metaparamsSatellite,'$.PARAMETER.western_lon')}},
+                    {{=jsonpath(workflow.parameters.metaparamsSatellite,'$.PARAMETER.northern_lat')}},
+                    {{=jsonpath(workflow.parameters.metaparamsSatellite,'$.PARAMETER.eastern_lon')}}]
+          - name: Format-Date-Forecast
+            template: format-date-forecast
+            arguments:
+              parameters:
+                - name: date
+                  value: '{{workflow.parameters.date}}'
+                - name: forecast-hour
+                  value: '{{workflow.parameters.forecast-hour}}'
+                - name: parameters-time-forecast
+                  value: '{{workflow.parameters.parameters-time-forecast}}'
+          - name: Format-Date-Satellite
+            template: format-date-satellite
+            arguments:
+              parameters:
+                - name: date
+                  value: '{{workflow.parameters.date}}'
+                - name: start-satellite-hour
+                  value: '{{workflow.parameters.start-satellite-hour}}'
+                - name: end-satellite-hour
+                  value: '{{workflow.parameters.end-satellite-hour}}'
+                - name: parameters-time-satellite
+                  value: '{{workflow.parameters.parameters-time-satellite}}'
+          - name: Fetch-Process-Config
+            template: fetch-process-config
+            arguments:
+              parameters:
+                - name: process-config
+                  value: '{{workflow.parameters.processConfig}}'
+                - name: output-dir
+                  value: /tmp
+                - name: process-config-file
+                  value: conf-process.json
+                - name: process
+                  value: params_process
+          - name: Fetch-Parameters-Satellite
+            template: fetch-parameters
+            arguments:
+              parameters:
+                - name: params-variables
+                  value: '{{workflow.parameters.parameters-variables-satellite}}'
+                - name: params-time
+                  value: >-
+                    {{tasks.Format-Date-Satellite.outputs.parameters.params-time}}
+                - name: metaparams
+                  value: '{{workflow.parameters.metaparamsSatellite}}'
+                - name: params-variables-file
+                  value: params_variables.json
+                - name: params-time-file
+                  value: params_time.json
+                - name: metaparams-file
+                  value: metaparams.json
+                - name: output-dir
+                  value: /home/app/parameters
+                - name: params
+                  value: parameters_satellite
+            dependencies:
+              - Format-Date-Satellite
+          - name: Fetch-Parameters-Forecast
+            template: fetch-parameters
+            arguments:
+              parameters:
+                - name: params-variables
+                  value: '{{workflow.parameters.parameters-variables-forecast}}'
+                - name: params-time
+                  value: >-
+                    {{tasks.Format-Date-Forecast.outputs.parameters.params-time}}
+                - name: metaparams
+                  value: '{{workflow.parameters.metaparamsForecast}}'
+                - name: params-variables-file
+                  value: params_variables.json
+                - name: params-time-file
+                  value: params_time.json
+                - name: metaparams-file
+                  value: metaparams.json
+                - name: output-dir
+                  value: /home/app/parameters
+                - name: params
+                  value: parameters_forecast
+            dependencies:
+              - Format-Date-Forecast
+          - name: ICON-EU
+            template: icon-eu
+            arguments:
+              parameters:
+                - name: model
+                  value: ICON_EU
+                - name: workdir
+                  value: /home/app
+                - name: params-dir
+                  value: config
+                - name: share-dir
+                  value: share
+                - name: execution-dir
+                  value: logs
+                - name: output-dir
+                  value: data
+                - name: params-archive
+                  value: >-
+                    {{tasks.Fetch-Parameters-Forecast.outputs.parameters.outfile}}
+                - name: params-variables-file
+                  value: >-
+                    {{tasks.Fetch-Parameters-Forecast.outputs.parameters.params-variables-file}}
+                - name: params-time-file
+                  value: >-
+                    {{tasks.Fetch-Parameters-Forecast.outputs.parameters.params-time-file}}
+                - name: metaparams-file
+                  value: >-
+                    {{tasks.Fetch-Parameters-Forecast.outputs.parameters.metaparams-file}}
+                - name: config-file
+                  value: config.json
+                - name: exec_file
+                  value: logs_ICON_EU.json
+            dependencies:
+              - Fetch-Parameters-Forecast
+            when: >-
+              {{=jsonpath(workflow.parameters.metaparamsForecast,
+              '$.MODEL.ICON_EU')}}
+          - name: IFS
+            template: ifs
+            arguments:
+              parameters:
+                - name: model
+                  value: IFS
+                - name: workdir
+                  value: /home/app
+                - name: params-dir
+                  value: config
+                - name: share-dir
+                  value: share
+                - name: execution-dir
+                  value: logs
+                - name: output-dir
+                  value: data
+                - name: params-archive
+                  value: >-
+                    {{tasks.Fetch-Parameters-Forecast.outputs.parameters.outfile}}
+                - name: params-variables-file
+                  value: >-
+                    {{tasks.Fetch-Parameters-Forecast.outputs.parameters.params-variables-file}}
+                - name: params-time-file
+                  value: >-
+                    {{tasks.Fetch-Parameters-Forecast.outputs.parameters.params-time-file}}
+                - name: metaparams-file
+                  value: >-
+                    {{tasks.Fetch-Parameters-Forecast.outputs.parameters.metaparams-file}}
+                - name: config-file
+                  value: config.json
+                - name: exec_file
+                  value: logs_IFS.json
+            dependencies:
+              - Fetch-Parameters-Forecast
+            when: >-
+              {{=jsonpath(workflow.parameters.metaparamsForecast,
+              '$.MODEL.IFS')}}
+          - name: SLSTR-2-AOD
+            template: slstr-2-aod
+            arguments:
+              parameters:
+                - name: model
+                  value: SLSTR_2_AOD
+                - name: workdir
+                  value: /home/app
+                - name: params-dir
+                  value: config
+                - name: share-dir
+                  value: share
+                - name: execution-dir
+                  value: logs
+                - name: output-dir
+                  value: data
+                - name: params-archive
+                  value: >-
+                    {{tasks.Fetch-Parameters-Satellite.outputs.parameters.outfile}}
+                - name: params-variables-file
+                  value: >-
+                    {{tasks.Fetch-Parameters-Satellite.outputs.parameters.params-variables-file}}
+                - name: params-time-file
+                  value: >-
+                    {{tasks.Fetch-Parameters-Satellite.outputs.parameters.params-time-file}}
+                - name: metaparams-file
+                  value: >-
+                    {{tasks.Fetch-Parameters-Satellite.outputs.parameters.metaparams-file}}
+                - name: config-file
+                  value: config.json
+                - name: exec_file
+                  value: logs_SLSTR_2_AOD.json
+            dependencies:
+              - Fetch-Parameters-Satellite
+            when: >-
+              {{=jsonpath(workflow.parameters.metaparamsSatellite,
+              '$.MODEL.SLSTR_2_AOD')}}
+          - name: SY-2-AOD
+            template: sy-2-aod
+            arguments:
+              parameters:
+                - name: model
+                  value: SY_2_AOD
+                - name: workdir
+                  value: /home/app
+                - name: params-dir
+                  value: config
+                - name: share-dir
+                  value: share
+                - name: execution-dir
+                  value: logs
+                - name: output-dir
+                  value: data
+                - name: params-archive
+                  value: >-
+                    {{tasks.Fetch-Parameters-Satellite.outputs.parameters.outfile}}
+                - name: params-variables-file
+                  value: >-
+                    {{tasks.Fetch-Parameters-Satellite.outputs.parameters.params-variables-file}}
+                - name: params-time-file
+                  value: >-
+                    {{tasks.Fetch-Parameters-Satellite.outputs.parameters.params-time-file}}
+                - name: metaparams-file
+                  value: >-
+                    {{tasks.Fetch-Parameters-Satellite.outputs.parameters.metaparams-file}}
+                - name: config-file
+                  value: config.json
+                - name: exec_file
+                  value: logs_SY_2_AOD.json
+            dependencies:
+              - Fetch-Parameters-Satellite
+            when: >-
+              {{=jsonpath(workflow.parameters.metaparamsSatellite,
+              '$.MODEL.SY_2_AOD')}}
+          - name: mv-forecast
+            template: mv
+            arguments:
+              parameters:
+                - name: input-dir
+                  value: input8
+                - name: output-dir
+                  value: raw_data
+                - name: outfile
+                  value: raw_data_forecast.tgz
+                - name: first-source
+                  value: '{{tasks.IFS.outputs.parameters.model-name}}'
+                - name: second-source
+                  value: '{{tasks.ICON-EU.outputs.parameters.model-name}}'
+            dependencies:
+              - ICON-EU
+              - IFS
+          - name: merge-satellite
+            template: merge-satellite
+            arguments:
+              parameters:
+                - name: workdir
+                  value: /home/app
+                - name: params-dir
+                  value: config
+                - name: params-variables
+                  value: >-
+                    {{tasks.Fetch-Parameters-Satellite.outputs.parameters.params-variables-file}}
+                - name: input-dir
+                  value: data/raw
+                - name: output-dir
+                  value: data/out
+                - name: tmp_dir
+                  value: data/tmp
+                - name: execution-dir
+                  value: logs
+                - name: execution-file
+                  value: logs_MERGE_SAT.json
+                - name: params-archive
+                  value: >-
+                    {{tasks.Fetch-Parameters-Satellite.outputs.parameters.outfile}}
+                - name: inzipped
+                  value: '{{tasks.SLSTR-2-AOD.outputs.parameters.outfile}}'
+                - name: outzipped
+                  value: MERGE_SAT.tgz
+                - name: share-dir
+                  value: share
+                - name: params-variables-file
+                  value: >-
+                    {{tasks.Fetch-Parameters-Satellite.outputs.parameters.params-variables-file}}
+                - name: params-time-file
+                  value: >-
+                    {{tasks.Fetch-Parameters-Satellite.outputs.parameters.params-time-file}}
+                - name: metaparams-file
+                  value: >-
+                    {{tasks.Fetch-Parameters-Satellite.outputs.parameters.metaparams-file}}
+                - name: config-file
+                  value: config.json
+            dependencies:
+              - SY-2-AOD
+              - SLSTR-2-AOD
+            when: >-
+              {{=jsonpath(workflow.parameters.metaparamsSatellite,
+              '$.STEP.MERGE')}}
+          - name: merge-forecast
+            template: merge-forecast
+            arguments:
+              parameters:
+                - name: workdir
+                  value: /home/app
+                - name: params-dir
+                  value: config
+                - name: params-variables
+                  value: >-
+                    {{tasks.Fetch-Parameters-Forecast.outputs.parameters.params-variables-file}}
+                - name: input-dir
+                  value: data/raw
+                - name: output-dir
+                  value: data/out
+                - name: output-nc
+                  value: MERGE.nc
+                - name: execution-dir
+                  value: logs
+                - name: execution-file
+                  value: logs_MERGE_NWP.json
+                - name: params-archive
+                  value: >-
+                    {{tasks.Fetch-Parameters-Forecast.outputs.parameters.outfile}}
+                - name: inzipped
+                  value: '{{tasks.mv-forecast.outputs.parameters.outfile}}'
+                - name: outzipped
+                  value: MERGE.tgz
+                - name: share-dir
+                  value: share
+                - name: params-variables-file
+                  value: >-
+                    {{tasks.Fetch-Parameters-Forecast.outputs.parameters.params-variables-file}}
+                - name: params-time-file
+                  value: >-
+                    {{tasks.Fetch-Parameters-Forecast.outputs.parameters.params-time-file}}
+                - name: metaparams-file
+                  value: >-
+                    {{tasks.Fetch-Parameters-Forecast.outputs.parameters.metaparams-file}}
+                - name: config-file
+                  value: config.json
+            dependencies:
+              - mv-forecast
+            when: >-
+              {{=jsonpath(workflow.parameters.metaparamsForecast,
+              '$.STEP.MERGE')}}
+          - name: box-forecast
+            template: box-forecast
+            arguments:
+              parameters:
+                - name: workdir
+                  value: /data
+                - name: params-dir
+                  value: config
+                - name: params-variables
+                  value: >-
+                    {{tasks.Fetch-Parameters-Forecast.outputs.parameters.params-variables-file}}
+                - name: input-dir
+                  value: input
+                - name: input-nc
+                  value: '{{tasks.merge-forecast.outputs.parameters.output-nc}}'
+                - name: output-dir
+                  value: output
+                - name: output-nc
+                  value: MERGE_box.nc
+                - name: execution-dir
+                  value: logs
+                - name: execution-file
+                  value: logs_NWP_BOX.json
+                - name: params-archive
+                  value: >-
+                    {{tasks.Fetch-Parameters-Forecast.outputs.parameters.outfile}}
+                - name: inzipped
+                  value: '{{tasks.merge-forecast.outputs.parameters.outfile}}'
+                - name: outzipped
+                  value: BOX.tgz
+                - name: share-dir
+                  value: share
+                - name: params-variables-file
+                  value: >-
+                    {{tasks.Fetch-Parameters-Forecast.outputs.parameters.params-variables-file}}
+                - name: params-time-file
+                  value: >-
+                    {{tasks.Fetch-Parameters-Forecast.outputs.parameters.params-time-file}}
+                - name: metaparams-file
+                  value: >-
+                    {{tasks.Fetch-Parameters-Forecast.outputs.parameters.metaparams-file}}
+                - name: config-file
+                  value: config.json
+            dependencies:
+              - merge-forecast
+            when: >-
+              {{=jsonpath(workflow.parameters.metaparamsForecast,
+              '$.STEP.box')}}
+          - name: additional-calculations
+            template: additional-calculations
+            arguments:
+              parameters:
+                - name: workdir
+                  value: /home/app
+                - name: input-dir
+                  value: data
+                - name: config-dir
+                  value: config
+                - name: weather-dir
+                  value: weather
+                - name: sat-dir
+                  value: sat
+                - name: outdir
+                  value: out
+                - name: config-zipped
+                  value: >-
+                    {{tasks.Fetch-Process-Config.outputs.parameters.config-zipped}}
+                - name: config-file
+                  value: >-
+                    {{tasks.Fetch-Process-Config.outputs.parameters.conf-process-file}}
+                - name: input-weather
+                  value: '{{tasks.box-forecast.outputs.parameters.output-nc}}'
+                - name: input-weather-zipped
+                  value: '{{tasks.box-forecast.outputs.parameters.outfile}}'
+                - name: output-weather
+                  value: AIRD_weather.nc
+                - name: input-satellite
+                  value: >-
+                    {{tasks.Format-Date-Satellite.outputs.parameters.day}}_{{=jsonpath(workflow.parameters.metaparamsSatellite,
+                    '$.PARAMETER.grid')}}.nc
+                - name: input-satellite-zipped
+                  value: '{{tasks.merge-satellite.outputs.parameters.outfile}}'
+                - name: output-satellite
+                  value: AIRD_sat.nc
+                - name: outzipped
+                  value: AIRD.tgz
+            dependencies:
+              - box-forecast
+              - merge-satellite
+              - Fetch-Process-Config
+              - Format-Date-Satellite
+          - name: ai-inference
+            template: ai-inference
+            arguments:
+              parameters:
+                - name: workdir
+                  value: /home/app
+                - name: input-dir
+                  value: data
+                - name: config-dir
+                  value: config
+                - name: weather-dir
+                  value: weather
+                - name: sat-dir
+                  value: sat
+                - name: outdir
+                  value: out
+                - name: config-zipped
+                  value: >-
+                    {{tasks.Fetch-Process-Config.outputs.parameters.config-zipped}}
+                - name: config-file
+                  value: >-
+                    {{tasks.Fetch-Process-Config.outputs.parameters.conf-process-file}}
+                - name: zone
+                  value: '{{item}}'
+                - name: input-weather
+                  value: >-
+                    {{tasks.additional-calculations.outputs.parameters.outfile-weather}}
+                - name: input-satellite
+                  value: >-
+                    {{tasks.additional-calculations.outputs.parameters.outfile-satellite}}
+                - name: input-zipped
+                  value: >-
+                    {{tasks.additional-calculations.outputs.parameters.aird-zipped}}
+                - name: output-ai
+                  value: >-
+                    AI_OUT_{{item}}.nc
+                - name: outzipped
+                  value: AI_OUT.tgz
+            dependencies:
+              - select-tiles
+              - additional-calculations
+              - Fetch-Process-Config
+            withParam: '{{tasks.select-tiles.outputs.parameters.list-zones}}'
+    - name: fetch-parameters
+      inputs:
+        parameters:
+          - name: params-variables
+          - name: params-time
+          - name: metaparams
+          - name: output-dir
+          - name: params-time-file
+          - name: params-variables-file
+          - name: metaparams-file
+          - name: params
+      outputs:
+        parameters:
+          - name: outfile
+            value: '{{inputs.parameters.params}}.tgz'
+          - name: params-variables-file
+            value: '{{inputs.parameters.params-variables-file}}'
+          - name: params-time-file
+            value: '{{inputs.parameters.params-time-file}}'
+          - name: metaparams-file
+            value: '{{inputs.parameters.metaparams-file}}'
+        artifacts:
+          - name: parameters
+            path: '{{inputs.parameters.output-dir}}'
+            s3:
+              key: '{{inputs.parameters.params}}.tgz'
+      metadata: {}
+      script:
+        name: params-script
+        image: >-
+          artifactory.thalesdigital.io/private-docker-aes-datavalo/agregateur/fetch-parameters:{{workflow.parameters.versionAgg}}
+        command:
+          - python
+          - fetch_params.py
+        args:
+          - '{{inputs.parameters.params-variables}}'
+          - '{{inputs.parameters.params-variables-file}}'
+          - '{{inputs.parameters.params-time}}'
+          - '{{inputs.parameters.params-time-file}}'
+          - '{{inputs.parameters.metaparams}}'
+          - '{{inputs.parameters.metaparams-file}}'
+          - '{{inputs.parameters.output-dir}}'
+        resources: {}
+        source: ''
+  entrypoint: nominal-workflow
+  arguments:
+    parameters:
+      - name: date
+        value: '{{workflow.creationTimestamp}}'
+        enum:
+          - '{{workflow.creationTimestamp}}'
+          - '2022-01-08T06:00:00Z'
+      - name: forecast-hour
+        value: '10'
+      - name: start-satellite-hour
+        value: '08'
+      - name: end-satellite-hour
+        value: '12'
+      - name: parameters-time-satellite
+        value: |-
+          {
+              "start_time": "2024-06-28T00:00:00.000Z",
+              "end_time": "2024-06-28T23:59:59.999Z"
+          }
+      - name: metaparamsSatellite
+        value: |-
+          {
+            "SOURCE": "SATELLITE",
+            "MODEL": {
+                      "SY_2_AOD": false,
+                      "SLSTR_2_AOD": true
+              },
+              "STEP": {
+                  "MERGE": true
+              },
+              "PARAMETER": {
+                  "grid": 0.05,
+                  "mode": "AM",
+                  "western_lon": -7.0,
+                  "eastern_lon": 21.0,
+                  "southern_lat": 27.0,
+                  "northern_lat": 53.0
+              }
+          }
+      - name: parameters-variables-satellite
+        value: |-
+          {
+              "SY_2_AOD": {
+                  "variables": [
+                          {
+                              "name": "AOD_550",
+                              "GRIB_shortName": "aod550",
+                              "GRIB_paramId": 210207
+                          }
+                      ]
+              },
+              "SLSTR_2_AOD": {
+                  "variables": [
+                          {
+                              "name": "AOD_550_Merged_OceanLand",
+                              "GRIB_shortName": "aod550",
+                              "GRIB_paramId": 210207
+                          }
+                      ]
+              }
+          }
+      - name: parameters-variables-forecast
+        value: |-
+          {
+            "ICON_EU": {
+                "variables": [
+                    {
+                          "variable": "u_10m",
+                          "description": "Zonal wind at 10m above ground",
+                          "level_type": "single-level",
+                          "level_type_name": "heightAboveGround",
+                          "levels": null
+                      },
+                      {
+                          "variable": "v_10m",
+                          "description": "Meridional wind at 10m above ground",
+                          "level_type": "single-level",
+                          "level_type_name": "heightAboveGround",
+                          "levels": null
+                      },
+                      {
+                          "variable": "ps",
+                          "description": "Surface pressure (not reduced)",
+                          "level_type": "single-level",
+                          "level_type_name": "surface",
+                          "levels": null
+                      },
+                      {
+                          "variable": "t",
+                          "description": "Temperature",
+                          "level_type": "pressure-level",
+                          "level_type_name": "isobaricInhPa",
+                          "levels": [
+                              500,
+                              800,
+                              825,
+                              850,
+                              875,
+                              900,
+                              925,
+                              950,
+                              1000
+                          ]
+                      },
+                      {
+                          "variable": "u",
+                          "description": "Zonal wind",
+                          "level_type": "pressure-level",
+                          "level_type_name": "isobaricInhPa",
+                          "levels": [
+                              500,
+                              800,
+                              825,
+                              850,
+                              875,
+                              900,
+                              925,
+                              950,
+                              1000
+                          ]
+                      },
+                      {
+                          "variable": "v",
+                          "description": "Meridional wind",
+                          "level_type": "pressure-level",
+                          "level_type_name": "isobaricInhPa",
+                          "levels": [
+                              500,
+                              800,
+                              825,
+                              850,
+                              875,
+                              900,
+                              925,
+                              950,
+                              1000
+                          ]
+                      },
+                      {
+                          "variable": "fi",
+                          "description": "Geopotential",
+                          "level_type": "pressure-level",
+                          "level_type_name": "isobaricInhPa",
+                          "levels": [
+                              500,
+                              800,
+                              825,
+                              850,
+                              875,
+                              900,
+                              925,
+                              950,
+                              1000
+                          ]
+                      },
+                      {
+                          "variable": "relhum",
+                          "description": "Relative humidity",
+                          "level_type": "pressure-level",
+                          "level_type_name": "isobaricInhPa",
+                          "levels": [
+                              500,
+                              850
+                          ]
+                      }
+                  ]
+              }
+          }
+      - name: parameters-time-forecast
+        value: >-
+          { "run_time": "2024-11-12T00:00:00.000Z", 
+          "forecasts":["2024-11-12T10:00:00.000Z"]}
+      - name: metaparamsForecast
+        value: |-
+          {
+            "SOURCE": "FORECAST",
+            "MODEL": {
+                  "GFS": false,
+                  "ICON_GLOBAL": false,
+                  "ICON_EU": true,
+                  "IFS": false
+                  },
+                  "STEP": {
+                      "MERGE": true,
+                      "interpolate-temporally": false,
+                      "interpolate-spatially": false,
+                      "box": true
+                  },
+                  "PARAMETER": {
+                      "grid": false,
+                      "western_lon": -7.0,
+                      "eastern_lon": 21.0,
+                      "southern_lat": 27.0,
+                      "northern_lat": 53.0
+                  }
+          }
+      - name: processConfig
+        value: |-
+          {
+              "function_order": 
+                  ["rename_by_short_name", "add_pt", "add_blh", "add_10si", "remove_10u", "remove_10v"], 
+              "variable_order": 
+                  [
+                      {"var": "blh", "data_type": "meteo", "isobaricInhPa": "None"}, 
+                      {"var": "10si", "data_type": "meteo", "isobaricInhPa": "None"}, 
+                      {"var": "sp", "data_type": "meteo", "isobaricInhPa": "None"}, 
+                      {"var": "aod550", "data_type": "sat", "isobaricInhPa": "None"}, 
+                      {"var": "u", "data_type": "meteo", "isobaricInhPa": 850}, 
+                      {"var": "r", "data_type": "meteo", "isobaricInhPa": 850}, 
+                      {"var": "r", "data_type": "meteo", "isobaricInhPa": 500}, 
+                      {"var": "t", "data_type": "meteo", "isobaricInhPa": 500}, 
+                      {"var": "v", "data_type": "meteo", "isobaricInhPa": 500}
+                  ]
+          }
+      - name: versionAgg
+        value: v0.1.2
+      - name: node
+        value: datavalo-worker-3.datavalo-integ.local
+  serviceAccountName: argo-floria-workflow-controller
+  parallelism: 1
+  artifactRepositoryRef:
+    configMap: platform-config-map
+    key: artifact-repository
+  nodeSelector:
+    kubernetes.io/hostname: '{{workflow.parameters.node}}'
+  artifactGC:
+    strategy: OnWorkflowDeletion
+    serviceAccountName: argo-floria-workflow-controller
+    forceFinalizerRemoval: true
